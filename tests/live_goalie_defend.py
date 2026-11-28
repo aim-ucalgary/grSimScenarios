@@ -46,8 +46,8 @@ def main():
     ap.add_argument("--goal-y", type=float, default=0.0)
     ap.add_argument("--goal-half-width", type=float, default=0.5)
     ap.add_argument("--shots", type=int, default=6)
-    ap.add_argument("--speed-min", type=float, default=2.5, help="shot speed range, m/s")
-    ap.add_argument("--speed-max", type=float, default=5.0)
+    ap.add_argument("--speed-min", type=float, default=3.5, help="shot speed range, m/s")
+    ap.add_argument("--speed-max", type=float, default=6.0)
     ap.add_argument("--off-target-prob", type=float, default=0.0,
                     help="fraction of shots aimed just outside the posts (default 0: all on target)")
     ap.add_argument("--seed", type=int, default=None)

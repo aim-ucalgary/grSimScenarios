@@ -37,7 +37,7 @@ SHOT_MIN_MPS = 0.3          # ball slower than this is not treated as a shot
 SHOT_MARGIN_M = 0.10        # also defend shots this far outside the posts
 ROBOT_RADIUS_M = 0.09
 BALL_RADIUS_M = 0.0215
-TURN_FREEZE_GAP_M = 0.05    # ball closer than this to the robot's body: stop turning
+TURN_FREEZE_GAP_M = 0.01    # ball closer than this to the robot's body: stop turning
 
 CLEAR_MIN_M = 0.30          # ball must be this far from the goal line to be cleared
 CLEAR_MAX_M = 1.20
@@ -58,31 +58,38 @@ def goalie_target(ball, vel, goal_x, goal_y, half_width, inward_sign):
     """
     depth_x = goal_x + inward_sign * GOALIE_DEPTH_M
     if ball is None:
-        return (depth_x, goal_y), "idle"
+        return (depth_x, goal_y), "idle1"
 
     def clamp_y(y):
         return max(goal_y - half_width, min(goal_y + half_width, y))
-
+    rv =""
     speed = math.hypot(*vel)
     if speed >= SHOT_MIN_MPS:
         ux, uy = vel[0] / speed, vel[1] / speed
         if abs(ux) > 1e-6 and (goal_x - ball[0]) * ux > 0:       # heading at the goal line
             s_line = (goal_x - ball[0]) / ux                       # distance along its path
-            if speed * speed >= 2.0 * BALL_DECEL_MPS2 * s_line:    # it gets there
+            if speed * speed *3 >= 2.0 * BALL_DECEL_MPS2 * s_line:    # it gets there, *3 is a safety dactor
                 y_cross = ball[1] + uy * s_line
                 if abs(y_cross - goal_y) <= half_width + SHOT_MARGIN_M:
                     return (depth_x, clamp_y(y_cross)), "shot"       # block at the crossing point
-
+                else:
+                    rv = "idleIf3"
+            else:
+                rv ="idleIf2"
+        else:
+            rv ="idleIf1"
     dx, dy = ball[0] - goal_x, ball[1] - goal_y
     dist = math.hypot(dx, dy)
     if dist < 1e-3 or dx * inward_sign <= 0:                       # ball level with/behind the line
-        return (depth_x, goal_y), "idle"
+        return (depth_x, goal_y), "idle2"
     d = max(GOALIE_DEPTH_M, min(GOALIE_ARC_M, 0.5 * dist))
     x = goal_x + dx / dist * d
     y = goal_y + dy / dist * d
     if (x - goal_x) * inward_sign < GOALIE_DEPTH_M:
         x = depth_x
-    return (x, clamp_y(y)), "idle"
+    if rv != "":
+        return (x, clamp_y(y)), rv
+    return (x, clamp_y(y)), "idle3"
 
 
 def goalie_defend(
@@ -162,7 +169,11 @@ def goalie_defend(
                 state["still_since"] = None
 
         (tx, ty), mode = goalie_target(b, vel, goal_x_m, goal_y_m, goal_half_width_m,
-                                       inward_sign)
+                                   inward_sign)
+        if mode == "shot":
+            print(round(tx, 4), round(ty, 4),)
+        if "idle" in mode:
+            mode = "idle"
         vx, vy = GOALIE_KP * (tx - pose[0]), GOALIE_KP * (ty - pose[1])
         norm = math.hypot(vx, vy)
         if norm > GOALIE_MAX_SPEED_MPS:
@@ -172,10 +183,11 @@ def goalie_defend(
         else:
             face = math.atan2(b[1] - pose[1], b[0] - pose[0])
             gap = math.hypot(b[0] - pose[0], b[1] - pose[1]) - ROBOT_RADIUS_M - BALL_RADIUS_M
-        if mode == "shot" or gap < TURN_FREEZE_GAP_M:
+        if mode == "shot" and gap < TURN_FREEZE_GAP_M:
             # Blocking a shot: all wheel speed goes to moving (turning would eat into it).
             # Ball at contact: the bearing swings wildly, so stop turning.
             w = 0.0
+            print(f"stop turning, gap = {gap}")
         else:
             w = max(-_b.MAX_ANGULAR_RADPS, min(
                 _b.MAX_ANGULAR_RADPS, _b.KP_ANGULAR * _b.angle_error(face, pose[2])))
