@@ -1,43 +1,39 @@
-"""Skill: goalie_defend, a classical goalkeeper.
-
-Units: metres, seconds, radians. Field frame, counter-clockwise positive.
-
-Three behaviours, chosen every control cycle:
-
-1. Shot: if the ball is moving toward the goal line and will reach it inside the
-   posts (using the same uniform-deceleration ball model as kick_to), slide to
-   where its path crosses the line (just in front of it) and block there. Shots
-   do not turn while doing it, and even slow, decelerating balls still count as
-   shots (the old cut-off made the goalie give up on a ball that slowed down).
-2. Idle: otherwise stand on the line from the goal centre to the ball, a short
-   way out ("arc" defence), so the angle to both posts is covered.
-3. Clear: if the ball comes to rest in front of the goal, kick it away toward
-   the side it is on (kick_to), then go back to defending.
-
-The goalie faces the ball, except while blocking a shot or when the ball is
-within TURN_FREEZE_GAP_M of its body: then it does not turn at all (a ball at
-contact makes the "face the ball" angle swing wildly and the robot would rotate
-away from the shot, and rotation also uses up wheel speed that the sideways
-move needs). It never
-leaves the posts' width.
-"""
-
 import math
 import time
+from collections import deque
 
 from helpers import behaviors as _b
-from skills.kick_to import kick_to, BALL_DECEL_MPS2
+from skills.kick_to import kick_to
 from skills.receive_ball import _VelocityEstimator
 
 GOALIE_DEPTH_M = 0.15       # centre this far in front of the goal line (minimum)
 GOALIE_ARC_M = 0.5          # idle distance from the goal centre toward the ball
 GOALIE_KP = 8.0
 GOALIE_MAX_SPEED_MPS = 2.5
+# The robot answers a velocity command late (vision delay + wheel/velocity lag, a few
+# hundred ms in total in your log), so pure P control on the position it sees overshoots
+# the target at nearly full speed. Instead steer toward where it will be, and never ask
+# for more speed than it can brake from:
+GOALIE_LEAD_S = 0.2         # look this far ahead along the robot's current velocity
+GOALIE_BRAKE_MPS2 = 5.0     # braking limit: speed <= sqrt(2 * this * distance to target)
+# Deceleration used ONLY for "will this ball reach the line?". kick_to's 1.4 m/s^2 is an
+# average over a whole kick (fast sliding phase + slow rolling phase). A slow ball is
+# already rolling: your log shows its speed falling 1.78 -> 1.67 m/s in ~9 samples
+# (~0.6-0.7 m/s^2). Lower value = more balls count as shots, which is the safe side.
+GOALIE_BALL_DECEL_MPS2 = 0.6
 SHOT_MIN_MPS = 0.3          # ball slower than this is not treated as a shot
 SHOT_MARGIN_M = 0.10        # also defend shots this far outside the posts
 ROBOT_RADIUS_M = 0.09
 BALL_RADIUS_M = 0.0215
 TURN_FREEZE_GAP_M = 0.01    # ball closer than this to the robot's body: stop turning
+
+# Shot path fit: the crossing point is read off a straight line fitted through the
+# ball's recent positions (a long baseline), not extrapolated from the newest
+# position plus a short-window velocity, which amplifies vision noise.
+PATH_WINDOW_S = 0.4         # use ball samples from this long ago
+PATH_MIN_POINTS = 4
+PATH_MIN_SPAN_M = 0.15      # the samples must cover at least this much path
+PATH_JUMP_M = 0.5           # a new sample this far from the last one = teleport/bounce: restart
 
 CLEAR_MIN_M = 0.30          # ball must be this far from the goal line to be cleared
 CLEAR_MAX_M = 1.20
@@ -51,10 +47,65 @@ CLEAR_TARGET_SIDE_M = 2.0   # ... and this far to the ball's side
 _ZERO = {"vx": 0.0, "vy": 0.0, "w": 0.0}
 
 
-def goalie_target(ball, vel, goal_x, goal_y, half_width, inward_sign):
+class _PathFit:
+    """Straight-line fit through the ball's recent distinct positions."""
+
+    def __init__(self):
+        self.pts = deque()  # (t, x, y)
+
+    def update(self, ball, now):
+        if ball is None:
+            return
+        if self.pts and (ball[0], ball[1]) == self.pts[-1][1:]:
+            return  # same vision frame read again
+        if self.pts and math.hypot(ball[0] - self.pts[-1][1],
+                                   ball[1] - self.pts[-1][2]) > PATH_JUMP_M:
+            self.pts.clear()
+        self.pts.append((now, ball[0], ball[1]))
+        while self.pts and now - self.pts[0][0] > PATH_WINDOW_S:
+            self.pts.popleft()
+
+    def line(self, direction_hint):
+        """(cx, cy, ax, ay): a point on the path and its unit direction, or None.
+
+        The direction is oriented to agree with direction_hint (the velocity estimate).
+        """
+        n = len(self.pts)
+        if n < PATH_MIN_POINTS:
+            return None
+        cx = sum(p[1] for p in self.pts) / n
+        cy = sum(p[2] for p in self.pts) / n
+        sxx = sum((p[1] - cx) ** 2 for p in self.pts)
+        syy = sum((p[2] - cy) ** 2 for p in self.pts)
+        sxy = sum((p[1] - cx) * (p[2] - cy) for p in self.pts)
+        theta = 0.5 * math.atan2(2.0 * sxy, sxx - syy)   # principal axis
+        ax, ay = math.cos(theta), math.sin(theta)
+        proj = [(p[1] - cx) * ax + (p[2] - cy) * ay for p in self.pts]
+        if max(proj) - min(proj) < PATH_MIN_SPAN_M:
+            return None
+        if ax * direction_hint[0] + ay * direction_hint[1] < 0:
+            ax, ay = -ax, -ay
+        return cx, cy, ax, ay
+
+
+def drive_command(pos, robot_vel, target):
+    """Velocity command (vx, vy) toward target that does not overshoot a laggy robot."""
+    ex = target[0] - (pos[0] + robot_vel[0] * GOALIE_LEAD_S)
+    ey = target[1] - (pos[1] + robot_vel[1] * GOALIE_LEAD_S)
+    dist = math.hypot(ex, ey)
+    if dist < 1e-6:
+        return 0.0, 0.0
+    speed = min(GOALIE_MAX_SPEED_MPS, GOALIE_KP * dist,
+                math.sqrt(2.0 * GOALIE_BRAKE_MPS2 * dist))
+    return ex / dist * speed, ey / dist * speed
+
+
+def goalie_target(ball, vel, goal_x, goal_y, half_width, inward_sign, path=None):
     """Where the goalie should stand: ((x, y), mode) with mode 'shot' or 'idle'.
 
     A shot is met where the ball's path crosses the line (just in front of it).
+    path, if given, is (cx, cy, ax, ay) from _PathFit.line and replaces the
+    direction of vel (and the extrapolation from the newest ball position).
     """
     depth_x = goal_x + inward_sign * GOALIE_DEPTH_M
     if ball is None:
@@ -66,10 +117,15 @@ def goalie_target(ball, vel, goal_x, goal_y, half_width, inward_sign):
     speed = math.hypot(*vel)
     if speed >= SHOT_MIN_MPS:
         ux, uy = vel[0] / speed, vel[1] / speed
+        if path is not None:
+            ux, uy = path[2], path[3]                              # direction of the fitted line
         if abs(ux) > 1e-6 and (goal_x - ball[0]) * ux > 0:       # heading at the goal line
             s_line = (goal_x - ball[0]) / ux                       # distance along its path
-            if speed * speed *3 >= 2.0 * BALL_DECEL_MPS2 * s_line:    # it gets there, *3 is a safety dactor
-                y_cross = ball[1] + uy * s_line
+            if speed * speed >= 2.0 * GOALIE_BALL_DECEL_MPS2 * s_line:    # it gets there
+                if path is not None:
+                    y_cross = path[1] + path[3] * (goal_x - path[0]) / path[2]
+                else:
+                    y_cross = ball[1] + uy * s_line
                 if abs(y_cross - goal_y) <= half_width + SHOT_MARGIN_M:
                     return (depth_x, clamp_y(y_cross)), "shot"       # block at the crossing point
                 else:
@@ -130,6 +186,8 @@ def goalie_defend(
     inward_heading = 0.0 if goal_x_m < 0 else math.pi
     deadline = time.monotonic() + timeout_s
     est = _VelocityEstimator()
+    fit = _PathFit()
+    robot_est = _VelocityEstimator()   # the goalie's own velocity, from its pose
     state = {"ball": None, "goals": 0, "in_net": False,
              "still_since": None, "clear_from": None, "stopped": False}
 
@@ -148,10 +206,13 @@ def goalie_defend(
             return None, False
         if ball_now is not None:
             est.update(ball_now, now)
+            fit.update(ball_now, now)
             state["ball"] = ball_now
+        robot_est.update((pose[0], pose[1]), now)
         b = state["ball"]
         vel = est.velocity()
         speed = math.hypot(*vel)
+        path = fit.line(vel) if speed >= SHOT_MIN_MPS else None
 
         if b is not None:
             in_net = ((b[0] - goal_x_m) * inward_sign < 0
@@ -169,15 +230,12 @@ def goalie_defend(
                 state["still_since"] = None
 
         (tx, ty), mode = goalie_target(b, vel, goal_x_m, goal_y_m, goal_half_width_m,
-                                   inward_sign)
+                                   inward_sign, path=path)
         if mode == "shot":
-            print(round(tx, 4), round(ty, 4),)
+            print(f"target:{tx:.4f}, {ty:.4f}, robot:{pose[0]:.4f}, {pose[1]:.4f}, ball:{b[0]:.4f}, {b[1]:.4f} ")
         if "idle" in mode:
             mode = "idle"
-        vx, vy = GOALIE_KP * (tx - pose[0]), GOALIE_KP * (ty - pose[1])
-        norm = math.hypot(vx, vy)
-        if norm > GOALIE_MAX_SPEED_MPS:
-            vx, vy = vx * GOALIE_MAX_SPEED_MPS / norm, vy * GOALIE_MAX_SPEED_MPS / norm
+        vx, vy = drive_command((pose[0], pose[1]), robot_est.velocity(), (tx, ty))
         if b is None:
             face, gap = inward_heading, math.inf
         else:
