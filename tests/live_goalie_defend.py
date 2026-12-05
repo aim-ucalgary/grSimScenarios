@@ -13,6 +13,12 @@ outside the posts; those are reported as "off target" and not scored. The score 
 saves / on-target shots.
 --clear-test places the ball at rest in front of the goal and checks that the goalie
 kicks it away without conceding.
+
+Debug output: aim_y is where the straight shot meets the GOAL LINE (x = --goal-x).
+Each shot also reports where the ball crossed the line x = goal line + --line-offset
+(default 0.15 m in front of it, where the goalie stands), interpolated between
+vision samples, next to the y the straight line predicts there and the goalie's y at
+that moment.
 """
 
 import argparse
@@ -45,6 +51,8 @@ def main():
     ap.add_argument("--goal-x", type=float, default=-4.5, help="our goal line X, m")
     ap.add_argument("--goal-y", type=float, default=0.0)
     ap.add_argument("--goal-half-width", type=float, default=0.5)
+    ap.add_argument("--line-offset", type=float, default=0.15,
+                    help="debug line: this far in front of the goal line (the goalie's depth)")
     ap.add_argument("--shots", type=int, default=6)
     ap.add_argument("--speed-min", type=float, default=3.5, help="shot speed range, m/s")
     ap.add_argument("--speed-max", type=float, default=6.0)
@@ -59,6 +67,7 @@ def main():
         random.seed(args.seed)
 
     inward = 1.0 if args.goal_x < 0 else -1.0   # +1 when the field is at larger x
+    line_x = args.goal_x + inward * args.line_offset   # the debug line (-4.35 for the defaults)
     cmd_endpoint = (args.host, TEAM_PORTS[args.team])
     ctl_endpoint = (args.host, CONTROL_PORT)
     sock = com.open_socket()
@@ -88,15 +97,28 @@ def main():
             clear_ball=args.clear_test,   # shots mode: no clearing, the ball is teleported away
             should_stop=stop.is_set, timeout_s=3600.0)
 
-    def watch(seconds):
-        """Return (ever_in_net, final_ball) after watching the ball for a while."""
-        scored, end = False, time.monotonic() + seconds
+    def watch(seconds, cross_x=None):
+        """Watch the ball for a while.
+
+        Returns (ever_in_net, final_ball, crossing). crossing is None, or
+        (ball_y, goalie_y) at the first time the ball passed the line x = cross_x going
+        toward the goal, with ball_y interpolated between the two straddling samples.
+        """
+        scored, crossing, prev = False, None, None
+        end = time.monotonic() + seconds
         while time.monotonic() < end:
             b = get_ball()
             if b and in_net(b):
                 scored = True
+            if (b and prev and cross_x is not None and crossing is None and b != prev
+                    and (prev[0] - cross_x) * inward > 0 >= (b[0] - cross_x) * inward):
+                f = (prev[0] - cross_x) / (prev[0] - b[0])
+                pose = get_pose()
+                crossing = (prev[1] + f * (b[1] - prev[1]), pose[1] if pose else None)
+            if b:
+                prev = b
             time.sleep(0.02)
-        return scored, get_ball()
+        return scored, get_ball(), crossing
 
     try:
         setup.teleport_robot(sock, ctl_endpoint, args.team, args.goalie,
@@ -118,7 +140,7 @@ def main():
             bx, by = args.goal_x + inward * 0.7, args.goal_y + 0.3
             setup.teleport_ball(sock, ctl_endpoint, x_m=bx, y_m=by)
             print(f"ball placed at rest at ({bx:.2f}, {by:.2f}); waiting for the goalie to clear it")
-            scored, ball = watch(15.0)
+            scored, ball, _ = watch(15.0)
             if ball is None:
                 print("FAIL: lost the ball")
             else:
@@ -146,14 +168,25 @@ def main():
                 counts = abs(aim_y - args.goal_y) <= args.goal_half_width - ON_TARGET_MARGIN_M
                 setup.teleport_ball(sock, ctl_endpoint, x_m=sx, y_m=sy,
                                     vx_mps=speed * dx / d, vy_mps=speed * dy / d)
-                scored, ball = watch(SHOT_WATCH_S)
+                scored, ball, crossing = watch(SHOT_WATCH_S, cross_x=line_x)
                 if counts:
                     on_target += 1
                     goals += scored
                     saves += not scored
                 label = ("GOAL" if scored else "save") if counts else "off target"
                 print(f"shot {n}: from ({sx:.1f}, {sy:+.1f}) aimed y={aim_y:+.2f} "
-                      f"at {speed:.1f} m/s -> {label}")
+                      f"(at the goal line x={args.goal_x:.2f}) at {speed:.1f} m/s -> {label}")
+                # Where the straight line from the shot start passes the debug line.
+                expected_y = sy + (aim_y - sy) * (line_x - sx) / (args.goal_x - sx)
+                if crossing:
+                    cy, gy = crossing
+                    print(f"  crossed x={line_x:.2f} at y={cy:+.3f} "
+                          f"(straight line predicts {expected_y:+.3f})"
+                          + (f"; goalie y={gy:+.3f}, ball minus goalie {cy - gy:+.3f} m"
+                             if gy is not None else ""))
+                else:
+                    print(f"  ball never crossed x={line_x:.2f} (stopped short, or blocked before it)")
+                print(f"  final ball ({ball[0]:.2f}, {ball[1]:.2f})" if ball else "  lost the ball")
                 # Park the ball away and give the goalie a moment to reset.
                 setup.teleport_ball(sock, ctl_endpoint, x_m=args.goal_x + inward * 4.0, y_m=3.0)
                 time.sleep(1.5)
