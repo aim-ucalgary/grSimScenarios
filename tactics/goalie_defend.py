@@ -34,6 +34,8 @@ PATH_WINDOW_S = 0.4         # use ball samples from this long ago
 PATH_MIN_POINTS = 4
 PATH_MIN_SPAN_M = 0.15      # the samples must cover at least this much path
 PATH_JUMP_M = 0.5           # a new sample this far from the last one = teleport/bounce: restart
+PATH_KINK_M = 0.06          # a new sample this far off the fitted line = deflection: restart
+SHOT_HOLD_S = 0.5           # after a shot, keep the last blocking spot this long (see _ShotLatch)
 
 CLEAR_MIN_M = 0.30          # ball must be this far from the goal line to be cleared
 CLEAR_MAX_M = 1.20
@@ -61,15 +63,17 @@ class _PathFit:
         if self.pts and math.hypot(ball[0] - self.pts[-1][1],
                                    ball[1] - self.pts[-1][2]) > PATH_JUMP_M:
             self.pts.clear()
+        axis = self._axis()
+        if axis is not None:
+            cx, cy, ax, ay = axis
+            if abs((ball[0] - cx) * ay - (ball[1] - cy) * ax) > PATH_KINK_M:
+                self.pts.clear()   # the ball hit something and changed direction
         self.pts.append((now, ball[0], ball[1]))
         while self.pts and now - self.pts[0][0] > PATH_WINDOW_S:
             self.pts.popleft()
 
-    def line(self, direction_hint):
-        """(cx, cy, ax, ay): a point on the path and its unit direction, or None.
-
-        The direction is oriented to agree with direction_hint (the velocity estimate).
-        """
+    def _axis(self):
+        """(cx, cy, ax, ay) of the best-fit line (direction sign arbitrary), or None."""
         n = len(self.pts)
         if n < PATH_MIN_POINTS:
             return None
@@ -83,9 +87,41 @@ class _PathFit:
         proj = [(p[1] - cx) * ax + (p[2] - cy) * ay for p in self.pts]
         if max(proj) - min(proj) < PATH_MIN_SPAN_M:
             return None
+        return cx, cy, ax, ay
+
+    def line(self, direction_hint):
+        """(cx, cy, ax, ay): a point on the path and its unit direction, or None.
+
+        The direction is oriented to agree with direction_hint (the velocity estimate).
+        """
+        axis = self._axis()
+        if axis is None:
+            return None
+        cx, cy, ax, ay = axis
         if ax * direction_hint[0] + ay * direction_hint[1] < 0:
             ax, ay = -ax, -ay
         return cx, cy, ax, ay
+
+
+class _ShotLatch:
+    """Keeps the last blocking spot for a short time after the shot ends.
+
+    Once the ball has passed the goalie (or touched it), its path can no longer be
+    predicted (it deflects, the fit has too few points) and the idle logic would
+    send the goalie off to the middle of the goal. Holding the last spot avoids that.
+    """
+
+    def __init__(self):
+        self.target, self.t = None, 0.0
+
+    def apply(self, target, mode, now):
+        if mode == "shot":
+            self.target, self.t = target, now
+            return target, mode
+        if self.target is not None and now - self.t < SHOT_HOLD_S:
+            return self.target, "shot"
+        self.target = None
+        return target, mode
 
 
 def drive_command(pos, robot_vel, target):
@@ -103,7 +139,8 @@ def drive_command(pos, robot_vel, target):
 def goalie_target(ball, vel, goal_x, goal_y, half_width, inward_sign, path=None):
     """Where the goalie should stand: ((x, y), mode) with mode 'shot' or 'idle'.
 
-    A shot is met where the ball's path crosses the line (just in front of it).
+    A shot is met where the ball's path crosses the goalie's own line, GOALIE_DEPTH_M in
+    front of the goal line (not where it crosses the goal line itself).
     path, if given, is (cx, cy, ax, ay) from _PathFit.line and replaces the
     direction of vel (and the extrapolation from the newest ball position).
     """
@@ -119,15 +156,15 @@ def goalie_target(ball, vel, goal_x, goal_y, half_width, inward_sign, path=None)
         ux, uy = vel[0] / speed, vel[1] / speed
         if path is not None:
             ux, uy = path[2], path[3]                              # direction of the fitted line
-        if abs(ux) > 1e-6 and (goal_x - ball[0]) * ux > 0:       # heading at the goal line
-            s_line = (goal_x - ball[0]) / ux                       # distance along its path
-            if speed * speed >= 2.0 * GOALIE_BALL_DECEL_MPS2 * s_line:    # it gets there
+        if abs(ux) > 1e-6 and (depth_x - ball[0]) * ux > 0:      # still on its way to the goalie's line
+            def y_at(x):
                 if path is not None:
-                    y_cross = path[1] + path[3] * (goal_x - path[0]) / path[2]
-                else:
-                    y_cross = ball[1] + uy * s_line
-                if abs(y_cross - goal_y) <= half_width + SHOT_MARGIN_M:
-                    return (depth_x, clamp_y(y_cross)), "shot"       # block at the crossing point
+                    return path[1] + path[3] * (x - path[0]) / path[2]
+                return ball[1] + uy * (x - ball[0]) / ux
+            s_goal = (goal_x - ball[0]) / ux                       # path length to the goal line
+            if speed * speed >= 2.0 * GOALIE_BALL_DECEL_MPS2 * s_goal:    # it gets there
+                if abs(y_at(goal_x) - goal_y) <= half_width + SHOT_MARGIN_M:   # and scores
+                    return (depth_x, clamp_y(y_at(depth_x))), "shot"   # block where it crosses OUR line
                 else:
                     rv = "idleIf3"
             else:
@@ -188,6 +225,7 @@ def goalie_defend(
     est = _VelocityEstimator()
     fit = _PathFit()
     robot_est = _VelocityEstimator()   # the goalie's own velocity, from its pose
+    latch = _ShotLatch()
     state = {"ball": None, "goals": 0, "in_net": False,
              "still_since": None, "clear_from": None, "stopped": False}
 
@@ -231,8 +269,9 @@ def goalie_defend(
 
         (tx, ty), mode = goalie_target(b, vel, goal_x_m, goal_y_m, goal_half_width_m,
                                    inward_sign, path=path)
+        (tx, ty), mode = latch.apply((tx, ty), mode, now)
         if mode == "shot":
-            print(f"target:{tx:.4f}, {ty:.4f}, robot:{pose[0]:.4f}, {pose[1]:.4f}, ball:{b[0]:.4f}, {b[1]:.4f} ")
+            print(round(tx, 4), round(ty, 4),)
         if "idle" in mode:
             mode = "idle"
         vx, vy = drive_command((pose[0], pose[1]), robot_est.velocity(), (tx, ty))
