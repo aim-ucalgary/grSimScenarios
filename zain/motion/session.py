@@ -34,7 +34,8 @@ MAX_ROBOT_ID = 16
 
 class Session:
     def __init__(self, backend, team: str = "blue", rate_hz: float = 100.0,
-                 opponent_growth: float = 0.25, planning_share: float = 0.4) -> None:
+                 opponent_growth: float = 0.25, planning_share: float = 0.4,
+                 urgent_budget: float = 0.005) -> None:
         if team not in ("blue", "yellow"):
             raise ValueError("team must be 'blue' or 'yellow'")
         self.backend = backend
@@ -45,6 +46,9 @@ class Session:
         # Fraction of wall time that periodic (improvement) re-plans may use.
         # Robots take turns; urgent re-plans always run but count against it.
         self.planning_share = planning_share
+        # Planning time (s) per cycle after which other robots' lost-tracking
+        # re-plans wait for a later cycle (see MotionController.max_defer).
+        self.urgent_budget = urgent_budget
         self.world = World()
 
     # -- scene ---------------------------------------------------------------
@@ -130,6 +134,9 @@ class Session:
             self._sense(now)
             elapsed = now - start
             plan_debt = max(0.0, plan_debt - (now - t_prev) * self.planning_share)
+            # Real time since the last command (the loop can run late on a busy
+            # machine); controllers scale their acceleration limit by it.
+            cycle_dt = min(max(now - t_prev, self.dt), 0.1)
             t_prev = now
             slot = turn % len(controllers) if controllers and plan_debt <= 0.0 else -1
             if on_cycle is not None:
@@ -142,6 +149,10 @@ class Session:
             ours = {c.id: self.world.robot(self.team, c.id, now) for c in controllers}
 
             commands = []
+            # Per-cycle planning budget: once one robot has re-planned this
+            # cycle, the others defer urgent re-plans (briefly) so a slow
+            # machine cannot stack several plans into one long cycle.
+            cycle_plan_s = 0.0
             for k, c in enumerate(controllers):
                 me = ours[c.id]
                 if me is None:
@@ -157,9 +168,11 @@ class Session:
                     else:                                   # lower priority: near-term only
                         o = ours[other.id]
                         obs.append(Obstacle(o.x, o.y, ROBOT_RADIUS, o.vx, o.vy, now, 0.0, horizon=0.4))
-                info = c.step(now, me, obs, self.dt, may_replan=k == slot)
+                info = c.step(now, me, obs, cycle_dt, may_replan=k == slot,
+                              may_replan_urgent=cycle_plan_s < self.urgent_budget)
                 if info.replanned and info.plan is not None:
                     plan_debt += info.plan.plan_ms / 1000.0
+                    cycle_plan_s += info.plan.plan_ms / 1000.0
                 commands.append(info.command)
                 if c.arrived and c.id not in log.arrived_at:
                     log.arrived_at[c.id] = elapsed

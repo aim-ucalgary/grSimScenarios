@@ -68,6 +68,7 @@ class ControlConfig:
     replan_period: float = 0.10  # s, obstacle planner refresh interval
     max_correction: float = 1.0  # m/s, cap on the feedback part of the command
     final_approach: float = 0.25  # s, stop re-planning this close to a pass-through goal
+    max_defer: float = 0.10      # s, longest an urgent re-plan may wait for a planning slot
     tolerance: Tolerance = Tolerance()
 
 
@@ -101,6 +102,7 @@ class MotionController:
         self._orient: OrientTrajectory | None = None
         self._orient_t0 = 0.0
         self._last_plan_t = -math.inf
+        self._urgent_since: float | None = None   # when a deferred urgent re-plan was first due
         self._cmd = np.zeros(2)
         self._in_tol_since: float | None = None
         self.arrived = False
@@ -118,12 +120,15 @@ class MotionController:
 
     # -- control -------------------------------------------------------------
     def step(self, now: float, me: RobotState, obstacles=(), dt: float = 0.01,
-             may_replan: bool = True) -> StepInfo:
-        """One control cycle. ``me`` is this robot's state at ``now``.
+             may_replan: bool = True, may_replan_urgent: bool = True) -> StepInfo:
+        """One control cycle. ``me`` is this robot's state at ``now``; ``dt`` is
+        the real time since the previous command.
 
-        ``may_replan=False`` skips the periodic (improvement) re-plan this cycle;
-        urgent re-plans still happen. The session uses it to share the planning
-        time between robots."""
+        ``may_replan=False`` skips the periodic (improvement) re-plan this cycle.
+        ``may_replan_urgent=False`` also defers an urgent re-plan (the robot keeps
+        tracking its current trajectory), but never for longer than
+        ``max_defer`` and never when there is no trajectory yet. The session uses
+        both to share the planning time between robots."""
         cfg = self.cfg
         lim = cfg.limits
         t_cmd = now + cfg.latency
@@ -156,25 +161,34 @@ class MotionController:
         else:
             remaining = math.inf if self.path is None else self.path.total_time - (t_cmd - self.path_t0)
             passing = np.hypot(*self.goal_vel) > 0.05
-            # Urgent: no plan yet, a new goal, lost tracking, or an obstacle now
-            # blocks a plan that was clear. Periodic: look for a better plan, but
-            # only if one can exist (a clear direct trajectory is already optimal)
-            # and only when the session gives this robot a planning slot.
-            urgent = self.path is None or self._last_plan_t == -math.inf or track_err >= cfg.replan_error
+            # Urgent: no plan yet, a new goal, an obstacle now blocks a plan that
+            # was clear, or lost tracking. Only the last may wait (up to
+            # ``max_defer``) for a planning slot. Periodic: look for a better
+            # plan, but only if one can exist (a clear direct trajectory is
+            # already optimal) and only when the session gives this robot a slot.
+            fresh = self.path is None or self._last_plan_t == -math.inf
             improvable = True
-            if not urgent:
+            blocked = False
+            if not fresh:
                 statics = np.array([(o.x, o.y, o.radius) for o in obstacles
                                     if getattr(o, "moving", True) is False]).reshape(-1, 3)
                 movers = [o for o in obstacles if getattr(o, "moving", True) is not False]
                 clear = self.planner.check(self.path, self.path_t0, statics, movers).feasible
-                urgent = not clear and self.plan is not None and self.plan.feasible
+                blocked = not clear and self.plan is not None and self.plan.feasible
                 improvable = not (clear and self.plan is not None and self.plan.kind == "direct")
+            lost = not fresh and track_err >= cfg.replan_error
+            if lost and not may_replan_urgent:
+                if self._urgent_since is None:
+                    self._urgent_since = now
+                lost = now - self._urgent_since >= cfg.max_defer
+            urgent = fresh or blocked or lost
             due = urgent or (may_replan and improvable and now - self._last_plan_t >= cfg.replan_period
                              and not (passing and remaining <= cfg.final_approach))
             if due:
                 self.plan = self.planner.plan(t_cmd, p_cmd, v_cmd, goal.pos, self.goal_vel, obstacles)
                 self.path, self.path_t0 = self.plan.path, t_cmd
                 self._last_plan_t = now
+                self._urgent_since = None
                 replanned = True
 
         # Heading: re-plan the rotation from the reference (or measurement) every cycle.
