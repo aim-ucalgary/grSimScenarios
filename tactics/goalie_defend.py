@@ -271,7 +271,7 @@ def goalie_defend(
                                    inward_sign, path=path)
         (tx, ty), mode = latch.apply((tx, ty), mode, now)
         if mode == "shot":
-            print(round(tx, 4), round(ty, 4),)
+            print(f"target: {tx:.4f}, {ty:.4f}, robot: {pose[0]:.4f}, {pose[1]:.4f}, ball: {b[0]:.4f}, {b[1]:.4f}")
         if "idle" in mode:
             mode = "idle"
         vx, vy = drive_command((pose[0], pose[1]), robot_est.velocity(), (tx, ty))
